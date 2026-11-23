@@ -25,14 +25,16 @@ Please [report issues on the issue tracker](https://github.com/zero-peak/ZeroOme
 Chromium users can enable **Proxy Environment Spoofing** under
 Options > General. Multiple named presets can be configured, each with an
 IANA time zone and BCP 47 language. The active preset can be switched from
-the toolbar popup; choosing a preset enables spoofing and reloads the active
-page so early page scripts and request headers use the new environment.
-The active preset is applied in manual proxy profiles or when the document URL
-explicitly matches
-an existing rule whose final profile is neither Direct nor System.
-Default-profile fallbacks do not enable spoofing. Chromium also aligns
-the network `Accept-Language` request header with the configured language. It
-requires Chrome 119 or later.
+the toolbar popup. Choosing a preset enables the feature and reloads the active
+page. Each HTTP(S) document uses the preset when its URL resolves to a fixed
+proxy server through a rule, a manually selected profile, or a default profile.
+Direct and bypassed URLs, System, and routes that depend on a custom PAC script
+or WPAD use the browser's native time zone and language.
+
+Chromium aligns the network `Accept-Language` header for the matching main
+document URL in its tab. Iframe requests and other resources use the browser's
+default header. A request sent before the rule is installed also uses the
+default header. This feature requires Chrome 119 or later.
 The shims remain installed in passthrough mode on non-matching pages, so deep
 anti-tampering checks can still detect wrapped constructors. Chrome also does
 not guarantee that navigation events run before the page's first synchronous

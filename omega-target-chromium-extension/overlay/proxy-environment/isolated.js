@@ -41,23 +41,29 @@
     port.dispatchEvent(new Event(CHANGE_EVENT));
   };
 
-  chrome.runtime.onMessage.addListener(message => {
-    if (message && message.method === 'proxyEnvironment.update') {
+  const documentUrl = url => url.split('#', 1)[0];
+  const requestedUrl = documentUrl(location.href);
+  let receivedUpdate = false;
+
+  // A history update can change the URL while the initial reply is in flight.
+  chrome.runtime.onMessage.addListener(message =>
+  {
+    if (message && message.method === 'proxyEnvironment.update' &&
+        typeof message.url === 'string' &&
+        documentUrl(message.url) === documentUrl(location.href))
+    {
+      receivedUpdate = true;
       apply(message.state);
     }
   });
 
-  chrome.runtime.sendMessage({
-    method: 'getProxyEnvironment',
-    args: [{
-      url: location.href,
-      referrer: document.referrer
-    }]
-  }, response => {
-    if (chrome.runtime.lastError) {
-      apply(null);
+  chrome.runtime.sendMessage({ method: 'getProxyEnvironment' }, response =>
+  {
+    const error = chrome.runtime.lastError;
+    if (receivedUpdate || documentUrl(location.href) !== requestedUrl)
+    {
       return;
     }
-    apply(response && response.result);
+    apply(!error && response && response.result);
   });
 })();

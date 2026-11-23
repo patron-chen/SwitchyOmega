@@ -13,28 +13,19 @@ ENVIRONMENT_OPTION_KEYS = [
   '-proxyEnvironmentProfiles'
   '-proxyEnvironmentActiveProfileId'
 ]
-GLOBAL_HEADER_RULE_ID = 1499999999
+LEGACY_GLOBAL_HEADER_RULE_ID = 1499999999
 HEADER_RULE_ID_MIN = 1500000000
 HEADER_RULE_ID_MAX = 1500004999
 
 class ProxyEnvironmentManager
-  @hasExplicitRuleMatch: Match.hasExplicitRuleMatch
-  @isProxyProfile: Match.isProxyProfile
-  @isManualProxyProfile: Match.isManualProxyProfile
-  @isResolvedMatch: Match.isResolvedMatch
-  @shouldEnableForMatch: Match.shouldEnableForMatch
-
   constructor: (@options, @log) ->
-    @_frameStates = {}
-    @_frameParents = {}
-    @_frameUrls = {}
+    @_settingsRevision = 0
     @_refreshTimer = null
     @_watchStop = null
     @_lastResolveErrorAt = 0
     @_headerRulesByTab = {}
     @_headerRuleIds = {}
     @_nextHeaderRuleId = HEADER_RULE_ID_MIN
-    @_globalHeaderRule = null
     @_headerRuleQueue = Promise.resolve()
     @_headerRuleReady = Promise.resolve()
 
@@ -61,7 +52,7 @@ class ProxyEnvironmentManager
       @registerScripts()
       @_headerRuleReady
     ])).then(=>
-      @scheduleRefreshAll()
+      @refreshAll()
       true
     ).catch((error) =>
       @log.error('Failed to initialize proxy environment scripts', error)
@@ -99,55 +90,30 @@ class ProxyEnvironmentManager
         }
       ]
 
-  getForSender: (sender, details = {}) ->
-    tabId = sender?.tab?.id
-    frameId = sender?.frameId ? 0
-    url = details.url ? sender?.url ? ''
-    @_beginFrame({tabId, frameId, url}) if tabId?
-
-    if @_isMatchableUrl(url)
-      key = @_frameKey(tabId, frameId) if tabId?
-      if key? and @_frameUrls[key] == url and @_frameStates[key]?
-        return Promise.resolve(@_frameStates[key])
-      return @resolve(url).then (state) =>
-        @_remember(tabId, frameId, state, url) if tabId?
-        state
-
-    state = @_frameStates[@_frameKey(tabId, frameId)] if tabId?
-    unless state? or not tabId?
-      parentFrameId = @_frameParents[@_frameKey(tabId, frameId)]
-      if parentFrameId? and parentFrameId >= 0
-        state = @_frameStates[@_frameKey(tabId, parentFrameId)]
-    return Promise.resolve(state) if state?
-
-    if @_isMatchableUrl(details.referrer)
-      return @resolve(details.referrer).then (state) =>
-        @_remember(tabId, frameId, state, url) if tabId?
-        state
-
-    state ?= @_frameStates[@_frameKey(tabId, 0)] if tabId?
-    Promise.resolve(state ? @_disabledState('opaque-url'))
+  getForSender: (sender) ->
+    @resolve(sender?.url)
 
   resolve: (url) ->
     @options.ready.then =>
       config = @_config()
       return @_disabledState('disabled', config) unless config.configured
-
-      request = OmegaPac.Conditions.requestFromUrl(url)
+      if @options.isSystem() or @options.proxyNotControllable()
+        return @_disabledState('unknown-proxy', config)
+      parsedUrl = Match.parseHttpUrl(url)
+      return @_disabledState('non-http-url', config) unless parsedUrl
+      revision = @_settingsRevision
+      request = Match.requestForUrl(parsedUrl, OmegaPac.Conditions)
       @options.matchProfile(request).then (match) =>
-        activeProfile = @options.currentProfile()
-        manualMode = ProxyEnvironmentManager.isManualProxyProfile(activeProfile)
-        enabled = ProxyEnvironmentManager.shouldEnableForMatch(
-          match, activeProfile)
+        if revision != @_settingsRevision
+          return @_disabledState('settings-changed')
+        enabled = Match.shouldEnableForMatch(
+          match, parsedUrl, request, OmegaPac.Conditions)
         {
           enabled: enabled
           timezone: config.timezone
           language: config.language
           profileName: match?.profile?.name ? ''
-          reason: if enabled
-            if manualMode then 'manual-proxy-profile' else 'explicit-proxy-rule'
-          else
-            'no-proxy-rule'
+          reason: if enabled then 'proxy-route' else 'no-proxy-route'
         }
     .catch((error) =>
       now = Date.now()
@@ -158,13 +124,10 @@ class ProxyEnvironmentManager
     )
 
   onBeforeNavigate: (details) ->
-    @_beginFrame(details)
-    unless @_isMatchableUrl(details.url)
-      state = @_inheritedState(details.tabId, details.frameId)
-      @_remember(details.tabId, details.frameId, state, details.url)
-      return
-    @resolve(details.url).then (state) =>
-      @_remember(details.tabId, details.frameId, state, details.url)
+    @prepareNavigation(details.tabId, details.url) if details.frameId == 0
+
+  prepareNavigation: (tabId, url) ->
+    @_queueHeaderRule(tabId, url)
 
   onCommitted: (details) ->
     @_updateFrame(details)
@@ -173,14 +136,7 @@ class ProxyEnvironmentManager
     @_updateFrame(details)
 
   onTabRemoved: (tabId) ->
-    prefix = tabId + ':'
-    for own key of @_frameStates when key.indexOf(prefix) == 0
-      delete @_frameStates[key]
-    for own key of @_frameParents when key.indexOf(prefix) == 0
-      delete @_frameParents[key]
-    for own key of @_frameUrls when key.indexOf(prefix) == 0
-      delete @_frameUrls[key]
-    @_queueHeaderRule(tabId, @_disabledState('tab-closed'))
+    @_queueHeaderRule(tabId)
 
   refreshAll: ->
     return unless @supported()
@@ -190,84 +146,66 @@ class ProxyEnvironmentManager
         do (tab) =>
           chrome.webNavigation.getAllFrames {tabId: tab.id}, (frames) =>
             return if chrome.runtime.lastError or not frames
-            @_refreshFrames(tab.id, frames)
-
-  _refreshFrames: (tabId, frames) ->
-    byId = {}
-    pending = {}
-    byId[frame.frameId] = frame for frame in frames
-    refreshFrame = (frame) =>
-      return pending[frame.frameId] if pending[frame.frameId]?
-      wait = Promise.resolve()
-      parent = byId[frame.parentFrameId]
-      wait = refreshFrame(parent) if parent?
-      pending[frame.frameId] = wait.then =>
-        @_updateFrame({
-          tabId: tabId
-          frameId: frame.frameId
-          parentFrameId: frame.parentFrameId
-          url: frame.url
-        })
-    Promise.all(refreshFrame(frame) for frame in frames)
+            for frame in frames
+              @_updateFrame(Object.assign({tabId: tab.id}, frame))
 
   scheduleRefreshAll: ->
-    @_frameUrls = {}
-    @_queueGlobalHeaderRule()
+    return unless @supported()
+    @_settingsRevision++
+    @_queueHeaderWork(=> @_clearHeaderRules())
     clearTimeout(@_refreshTimer) if @_refreshTimer?
     @_refreshTimer = setTimeout((=> @refreshAll()), 50)
 
   _updateFrame: (details) ->
-    @_beginFrame(details)
-    if @_isMatchableUrl(details.url)
-      getState = @resolve(details.url)
-    else
-      getState = Promise.resolve(
-        @_inheritedState(details.tabId, details.frameId))
-
+    revision = @_settingsRevision
+    getState = @resolve(details.url)
+    if details.frameId == 0
+      @_queueHeaderRule(details.tabId, details.url, getState)
     getState.then (state) =>
-      @_remember(details.tabId, details.frameId, state, details.url)
-      @_send(details.tabId, details.frameId, state)
-
-  _send: (tabId, frameId, state) ->
-    chrome.tabs.sendMessage tabId, {
-      method: 'proxyEnvironment.update'
-      state: state
-    }, {frameId: frameId}, -> chrome.runtime.lastError
-
-  _remember: (tabId, frameId, state, url) ->
-    return unless tabId?
-    key = @_frameKey(tabId, frameId)
-    return if url? and @_frameUrls[key]? and @_frameUrls[key] != url
-    @_frameStates[key] = state
-    @_frameUrls[key] = url if url?
-    @_queueHeaderRule(tabId, state) if frameId == 0
+      return unless details.documentId? and revision == @_settingsRevision
+      chrome.tabs.sendMessage details.tabId, {
+        method: 'proxyEnvironment.update'
+        url: details.url
+        state: state
+      }, {documentId: details.documentId}, -> chrome.runtime.lastError
 
   _restoreHeaderRules: ->
     api = chrome?.declarativeNetRequest
     return Promise.resolve(false) unless api?.getSessionRules?
     Promise.resolve(api.getSessionRules()).then (rules) =>
+      removeRuleIds = []
       for rule in rules ? [] when @_isHeaderRuleId(rule.id)
-        value = rule.action?.requestHeaders?[0]?.value
-        continue unless value?
-        if rule.id == GLOBAL_HEADER_RULE_ID
-          @_globalHeaderRule = {id: rule.id, value: value}
-          @_headerRuleIds[rule.id] = true
-          continue
-        tabId = rule.condition?.tabIds?[0]
-        continue unless tabId?
-        @_headerRulesByTab[tabId] = {id: rule.id, value: value}
-        @_headerRuleIds[rule.id] = true
+        condition = rule.condition
+        if rule.id != LEGACY_GLOBAL_HEADER_RULE_ID and
+            condition?.tabIds?.length == 1 and condition.regexFilter? and
+            condition.resourceTypes?.join() == 'main_frame' and
+            rule.action?.requestHeaders?[0]?.value?
+          @_rememberHeaderRule(rule)
+        else
+          removeRuleIds.push(rule.id)
+      return api.updateSessionRules({removeRuleIds}) if removeRuleIds.length
       true
     .catch((error) =>
       @log.error('Failed to restore proxy environment header rules', error)
       false
     )
 
-  _queueHeaderRule: (tabId, state) ->
-    return unless tabId? and chrome?.declarativeNetRequest?.updateSessionRules?
-    @_headerRuleQueue = @_headerRuleQueue.catch(-> null).then(=>
+  _queueHeaderRule: (tabId, url, getState) ->
+    return Promise.resolve(false) unless tabId? and tabId >= 0
+    revision = @_settingsRevision
+    @_queueHeaderWork =>
+      return false if url? and revision != @_settingsRevision
+      getState ?= @resolve(url) if url?
+      Promise.resolve(getState).then (state) =>
+        return false if url? and revision != @_settingsRevision
+        @_updateHeaderRule(tabId, url, state)
+
+  _queueHeaderWork: (update) ->
+    api = chrome?.declarativeNetRequest
+    return Promise.resolve(false) unless api?.updateSessionRules?
+    @_headerRuleQueue = @_headerRuleQueue.then(=>
       @_headerRuleReady
-    ).then(=> @_updateHeaderRule(tabId, state)).catch((error) =>
+    ).then(update).catch((error) =>
       now = Date.now()
       if now - @_lastResolveErrorAt >= 60000
         @_lastResolveErrorAt = now
@@ -275,84 +213,54 @@ class ProxyEnvironmentManager
       false
     )
 
-  _queueGlobalHeaderRule: ->
-    return unless chrome?.declarativeNetRequest?.updateSessionRules?
-    @_headerRuleQueue = @_headerRuleQueue.catch(-> null).then(=>
-      @_headerRuleReady
-    ).then(=> @_updateGlobalHeaderRule()).catch((error) =>
-      now = Date.now()
-      if now - @_lastResolveErrorAt >= 60000
-        @_lastResolveErrorAt = now
-        @log.error('Failed to update global Accept-Language header', error)
-      false
-    )
-
-  _updateGlobalHeaderRule: ->
-    config = @_config()
-    activeProfile = @options.currentProfile()
-    manualMode = ProxyEnvironmentManager.isManualProxyProfile(activeProfile)
-    value = if config.configured and manualMode
-      Match.languageHeaderValue(config.language)
-    else
-      ''
-    current = @_globalHeaderRule
-    return true if current?.value == value
-    return true unless value or current?
-
-    removeRuleIds = []
-    removeRuleIds.push(current.id) if current?
-    if value
-      for own tabId, rule of @_headerRulesByTab
-        removeRuleIds.push(rule.id)
-      addRules = [Match.buildLanguageHeaderRule(
-        GLOBAL_HEADER_RULE_ID, null, config.language)]
-    else
-      addRules = []
-
+  _clearHeaderRules: ->
+    removeRuleIds = (rule.id for own tabId, rule of @_headerRulesByTab)
+    return true unless removeRuleIds.length
     Promise.resolve(chrome.declarativeNetRequest.updateSessionRules({
       removeRuleIds: removeRuleIds
-      addRules: addRules
     })).then =>
-      delete @_headerRuleIds[current.id] if current?
-      @_globalHeaderRule = null
-      if value
-        for own tabId, rule of @_headerRulesByTab
-          delete @_headerRuleIds[rule.id]
-        @_headerRulesByTab = {}
-        @_globalHeaderRule = {id: GLOBAL_HEADER_RULE_ID, value: value}
-        @_headerRuleIds[GLOBAL_HEADER_RULE_ID] = true
+      @_headerRulesByTab = {}
+      @_headerRuleIds = {}
       true
 
-  _updateHeaderRule: (tabId, state) ->
+  _updateHeaderRule: (tabId, url, state) ->
     current = @_headerRulesByTab[tabId]
-    value = if state?.enabled and not @_globalHeaderRule?
-      Match.languageHeaderValue(state.language)
-    else
-      ''
-    return true unless value or current?
-    return true if current?.value == value
-
-    removeRuleIds = []
-    removeRuleIds.push(current.id) if current?
-    addRules = []
-    if value
+    rule = null
+    if state?.enabled
       id = current?.id ? @_allocateHeaderRuleId()
       unless id?
         throw new Error('No proxy environment header rule IDs available')
-      addRules.push(Match.buildLanguageHeaderRule(id, tabId, state.language))
+      rule = Match.buildLanguageHeaderRule(id, tabId, url, state.language)
+    return true unless current? or rule?
+    if current? and rule? and current.filter == rule.condition.regexFilter and
+        current.value == rule.action.requestHeaders[0].value
+      return true
 
-    Promise.resolve(chrome.declarativeNetRequest.updateSessionRules({
-      removeRuleIds: removeRuleIds
-      addRules: addRules
-    })).then =>
-      if current?
-        delete @_headerRuleIds[current.id]
-        delete @_headerRulesByTab[tabId]
-      if addRules.length
-        rule = addRules[0]
-        @_headerRuleIds[rule.id] = true
-        @_headerRulesByTab[tabId] = {id: rule.id, value: value}
+    removeRuleIds = if current? then [current.id] else []
+    addRules = if rule? then [rule] else []
+    api = chrome.declarativeNetRequest
+    forgetCurrent = =>
+      return unless current?
+      delete @_headerRuleIds[current.id]
+      delete @_headerRulesByTab[tabId]
+    Promise.resolve(api.updateSessionRules({removeRuleIds, addRules})).then =>
+      forgetCurrent()
+      @_rememberHeaderRule(rule) if rule?
       true
+    .catch (error) ->
+      # A rejected replacement leaves the old rule installed.
+      throw error unless current? and rule?
+      Promise.resolve(api.updateSessionRules({removeRuleIds})).then ->
+        forgetCurrent()
+        throw error
+
+  _rememberHeaderRule: (rule) ->
+    @_headerRuleIds[rule.id] = true
+    @_headerRulesByTab[rule.condition.tabIds[0]] = {
+      id: rule.id
+      filter: rule.condition.regexFilter
+      value: rule.action.requestHeaders[0].value
+    }
 
   _allocateHeaderRuleId: ->
     attempts = HEADER_RULE_ID_MAX - HEADER_RULE_ID_MIN + 1
@@ -365,37 +273,8 @@ class ProxyEnvironmentManager
     null
 
   _isHeaderRuleId: (id) ->
-    id == GLOBAL_HEADER_RULE_ID or
+    id == LEGACY_GLOBAL_HEADER_RULE_ID or
       id >= HEADER_RULE_ID_MIN and id <= HEADER_RULE_ID_MAX
-
-  _beginFrame: (details) ->
-    return unless details.tabId? and details.frameId?
-    @_trackParent(details)
-    return unless details.url?
-    key = @_frameKey(details.tabId, details.frameId)
-    if @_frameUrls[key] != details.url
-      delete @_frameStates[key]
-      @_frameUrls[key] = details.url
-
-  _trackParent: (details) ->
-    return unless details.tabId? and details.frameId? and
-      details.parentFrameId?
-    @_frameParents[@_frameKey(details.tabId, details.frameId)] =
-      details.parentFrameId
-
-  _inheritedState: (tabId, frameId) ->
-    parentFrameId = @_frameParents[@_frameKey(tabId, frameId)]
-    if parentFrameId? and parentFrameId >= 0
-      state = @_frameStates[@_frameKey(tabId, parentFrameId)]
-      return state if state?
-    state = @_frameStates[@_frameKey(tabId, 0)]
-    state ? @_disabledState('opaque-url')
-
-  _frameKey: (tabId, frameId) ->
-    tabId + ':' + (frameId ? 0)
-
-  _isMatchableUrl: (url) ->
-    typeof url == 'string' and /^https?:\/\//i.test(url)
 
   _changesAffectEnvironment: (changes) ->
     for own key of changes ? {}

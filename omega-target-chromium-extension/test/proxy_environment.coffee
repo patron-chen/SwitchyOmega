@@ -1,89 +1,264 @@
-chai = require('chai')
-expect = chai.expect
-
+expect = require('chai').expect
+OmegaTarget = require('../../omega-target/index.coffee')
+{Profiles} = OmegaTarget.OmegaPac
+Promise = OmegaTarget.Promise
+{Options} = OmegaTarget
 Match = require('../src/module/proxy_environment_match')
 
-describe 'ProxyEnvironmentManager', ->
-  fixed = {name: 'proxy', profileType: 'FixedProfile'}
-  pac = {name: 'pac', profileType: 'PacProfile'}
-  direct = {name: 'direct', profileType: 'DirectProfile'}
-  system = {name: 'system', profileType: 'SystemProfile'}
-  switchProfile = {name: 'auto', profileType: 'SwitchProfile'}
+# The generated browser bundle expects Browserify's process shim.
+targetPath = require.resolve('omega-target')
+cachedTarget = require.cache[targetPath]
+try
+  require.cache[targetPath] = {loaded: true, exports: OmegaTarget}
+  Manager = require('../src/module/proxy_environment')
+finally
+  if cachedTarget?
+    require.cache[targetPath] = cachedTarget
+  else
+    delete require.cache[targetPath]
 
-  explicit = (profileName = 'proxy') ->
-    {profileName: profileName, condition: {conditionType: 'HostCondition'}}
+bypass = (pattern) -> {conditionType: 'BypassCondition', pattern}
+rule = (pattern, profileName, conditionType = 'HostWildcardCondition') ->
+  {profileName, condition: {conditionType, pattern}}
 
-  it 'enables an explicitly matched fixed profile', ->
-    match = {profile: fixed, results: [explicit(), ['PROXY host:80', '', {}]]}
-    expect(Match.shouldEnableForMatch(match)).to.equal(true)
+createOptions = (currentProfile) ->
+  proxy = {scheme: 'http', host: 'proxy.example', port: 8080}
+  options = Object.create(Options.prototype)
+  options.ready = Promise.resolve()
+  options.proxyNotControllable = -> false
+  options._currentProfileName = currentProfile
+  options._options =
+    '-proxyEnvironmentEnabled': true
+    '-proxyEnvironmentTimezone': 'Asia/Tokyo'
+    '-proxyEnvironmentLanguage': 'ja-JP'
+    '+fixed': Profiles.create({
+      name: 'fixed'
+      profileType: 'FixedProfile'
+      fallbackProxy: proxy
+      bypassList: [
+        bypass('bypass.example')
+        bypass('DEFAULT-PORT.example:443')
+      ]
+    })
+    '+http only': Profiles.create({
+      name: 'http only'
+      profileType: 'FixedProfile'
+      proxyForHttp: proxy
+    })
+    '+auto': Profiles.create({
+      name: 'auto'
+      profileType: 'SwitchProfile'
+      defaultProfileName: 'fixed'
+      rules: [
+        rule('direct.example', 'direct')
+        rule('http-only.example', 'http only')
+        rule('nested.example', 'nested')
+        rule('pac.example', 'pac')
+        rule('missing.example', 'missing')
+      ]
+    })
+    '+paths': Profiles.create({
+      name: 'paths'
+      profileType: 'SwitchProfile'
+      defaultProfileName: 'direct'
+      rules: [
+        rule('*://paths.example/Proxy?x=1', 'fixed', 'UrlWildcardCondition')
+      ]
+    })
+    '+nested': Profiles.create({
+      name: 'nested'
+      profileType: 'VirtualProfile'
+      defaultProfileName: 'fixed'
+    })
+    '+pac': Profiles.create('pac', 'PacProfile')
+  options
 
-  it 'enables an explicitly matched PAC profile', ->
-    match = {profile: pac, results: [explicit('pac')]}
-    expect(Match.shouldEnableForMatch(match)).to.equal(true)
+createManager = (options) ->
+  new Manager(options, {error: (message, error) -> throw error})
 
-  it 'enables a manually selected fixed proxy profile', ->
-    match = {profile: fixed, results: [['PROXY host:80', '', {}]]}
-    expect(Match.shouldEnableForMatch(match, fixed)).to.equal(true)
+checkEnabled = (manager, url, enabled) ->
+  manager.resolve(url).then (state) ->
+    expect(state.enabled, url).to.equal(enabled)
 
-  it 'enables a manually selected PAC profile', ->
-    match = {profile: pac, results: []}
-    expect(Match.shouldEnableForMatch(match, pac)).to.equal(true)
+describe 'proxy environment route', ->
+  it 'enables explicit, nested, and default fixed proxy routes', ->
+    manager = createManager(createOptions('auto'))
+    Promise.all([
+      checkEnabled(manager, 'http://http-only.example/', true)
+      checkEnabled(manager, 'https://nested.example/', true)
+      checkEnabled(manager, 'https://default.example/', true)
+    ])
 
-  it 'disables direct and system results', ->
-    directMatch = {profile: direct, results: [explicit('direct')]}
-    systemMatch = {profile: system, results: [explicit('system')]}
-    expect(Match.shouldEnableForMatch(directMatch))
-      .to.equal(false)
-    expect(Match.shouldEnableForMatch(systemMatch))
-      .to.equal(false)
+  it 'honors bypasses and missing protocol servers after a match', ->
+    manager = createManager(createOptions('auto'))
+    Promise.all([
+      checkEnabled(manager, 'https://bypass.example/', false)
+      checkEnabled(manager, 'https://http-only.example/', false)
+    ])
 
-  it 'does not treat a default profile as an explicit match', ->
-    match = {profile: fixed, results: [['+proxy', null], ['PROXY host:80']]}
-    expect(Match.shouldEnableForMatch(match, switchProfile)).to.equal(false)
+  it 'enables a temporary rule and keeps its direct default native', ->
+    options = createOptions('direct')
+    options._tempProfileActive = true
+    options._tempProfile = Profiles.create({
+      name: ''
+      profileType: 'SwitchProfile'
+      defaultProfileName: 'direct'
+      rules: [rule('temporary.example', 'fixed')]
+    })
+    manager = createManager(options)
+    Promise.all([
+      checkEnabled(manager, 'https://temporary.example/', true)
+      checkEnabled(manager, 'https://default.example/', false)
+    ])
 
-  it 'does not enable manually selected direct or system profiles', ->
-    directMatch = {profile: direct, results: []}
-    systemMatch = {profile: system, results: []}
-    expect(Match.shouldEnableForMatch(directMatch, direct)).to.equal(false)
-    expect(Match.shouldEnableForMatch(systemMatch, system)).to.equal(false)
+  it 'resolves a rule-list match and its fallback', ->
+    options = createOptions('list')
+    options._options['+list'] = Profiles.create({
+      name: 'list'
+      profileType: 'RuleListProfile'
+      format: 'Switchy'
+      matchProfileName: 'fixed'
+      defaultProfileName: 'direct'
+      ruleList: '[SwitchyOmega Conditions]\n*.listed.example'
+    })
+    manager = createManager(options)
+    Promise.all([
+      checkEnabled(manager, 'https://www.listed.example/', true)
+      checkEnabled(manager, 'https://default.example/', false)
+    ])
 
-  it 'keeps an outer explicit match across nested defaults', ->
-    match = {
-      profile: fixed
-      results: [explicit('nested'), ['+proxy', null], ['PROXY host:80', '']]
-    }
-    expect(Match.shouldEnableForMatch(match)).to.equal(true)
+  it 'checks each URL in manual mode, including effective-port bypass', ->
+    manager = createManager(createOptions('fixed'))
+    Promise.all([
+      checkEnabled(manager, 'https://default.example/', true)
+      checkEnabled(manager, 'https://bypass.example/', false)
+      checkEnabled(manager, 'https://default-port.example/', false)
+      checkEnabled(manager, 'https://default-port.example:8443/', true)
+    ])
 
-  it 'fails closed when a referenced profile is missing', ->
-    match =
-      profile: {name: 'switch', profileType: 'SwitchProfile'}
-      results: [explicit('missing')]
-    expect(Match.shouldEnableForMatch(match)).to.equal(false)
+  it 'honors Chromium implicit bypasses in fixed and PAC modes', ->
+    nativeManager = createManager(createOptions('fixed'))
+    generated = createManager(createOptions('auto'))
+    urls = [
+      'http://localhost./'
+      'http://alias.localhost/'
+      'http://127.12.34.56/'
+      'http://169.254.1.2/'
+      'http://[fe80::1]/'
+      'http://[::ffff:127.0.0.2]/'
+    ]
+    Promise.all(checkEnabled(nativeManager, url, false) for url in urls).then ->
+      Promise.all(checkEnabled(generated, url, false) for url in urls)
+    .then -> checkEnabled(nativeManager, 'http://127.example/', true)
 
-  it 'fails closed when a default target is missing', ->
-    match =
-      profile: {name: 'switch', profileType: 'SwitchProfile'}
-      results: [explicit('switch'), ['+missing', null]]
-    expect(Match.shouldEnableForMatch(match)).to.equal(false)
+  it 'uses only the origin for HTTPS, and the path and query for HTTP', ->
+    manager = createManager(createOptions('paths'))
+    Promise.all([
+      checkEnabled(manager, 'http://paths.example/Proxy?x=1#fragment', true)
+      checkEnabled(manager, 'https://paths.example/Proxy?x=1', false)
+      checkEnabled(manager, 'http://paths.example/Direct?x=1', false)
+    ])
 
+  it 'keeps direct, system, PAC, and unresolved routes native', ->
+    manager = createManager(createOptions('auto'))
+    Promise.all([
+      checkEnabled(manager, 'https://direct.example/', false)
+      checkEnabled(manager, 'https://pac.example/', false)
+      checkEnabled(manager, 'https://missing.example/', false)
+      checkEnabled(createManager(createOptions('system')),
+        'https://default.example/', false)
+      checkEnabled(createManager(createOptions('pac')),
+        'https://default.example/', false)
+    ])
+
+  it 'uses the sender frame URL for its own state', ->
+    manager = createManager(createOptions('auto'))
+    Promise.all([
+      manager.getForSender({tab: {id: 42}, frameId: 1, url: 'about:blank'})
+        .then (state) -> expect(state.enabled).to.equal(false)
+      manager.getForSender({
+        tab: {id: 42}
+        frameId: 2
+        url: 'https://nested.example/'
+      }).then (state) -> expect(state.enabled).to.equal(true)
+    ])
+
+describe 'proxy environment request header', ->
   it 'builds an Accept-Language value from the configured locale', ->
     expect(Match.languageHeaderValue('en-US')).to.equal('en-US,en;q=0.9')
     expect(Match.languageHeaderValue('zh-CN')).to.equal('zh-CN,zh;q=0.9')
     expect(Match.languageHeaderValue('de')).to.equal('de')
 
-  it 'builds a tab-scoped session header rule', ->
-    rule = Match.buildLanguageHeaderRule(1500000000, 42, 'en-US')
-    expect(rule.action.type).to.equal('modifyHeaders')
-    expect(rule.action.requestHeaders[0]).to.deep.equal({
+  it 'matches the exact, case-sensitive main document URL within one tab', ->
+    url = 'https://proxy.example/Path+?value=*'
+    headerRule = Match.buildLanguageHeaderRule(1500000000, 42, url, 'en-US')
+    expect(headerRule.action.requestHeaders[0]).to.deep.equal({
       header: 'Accept-Language'
       operation: 'set'
       value: 'en-US,en;q=0.9'
     })
-    expect(rule.condition.tabIds).to.deep.equal([42])
-    expect(rule.condition.urlFilter).to.equal('|http')
+    expect(headerRule.condition.tabIds).to.deep.equal([42])
+    expect(headerRule.condition.resourceTypes).to.deep.equal(['main_frame'])
+    expect(headerRule.condition.isUrlFilterCaseSensitive).to.equal(true)
+    filter = new RegExp(headerRule.condition.regexFilter)
+    expect(filter.test(url)).to.equal(true)
+    expect(filter.test(url + '&extra=1')).to.equal(false)
+    expect(filter.test(url.replace('Path', 'path'))).to.equal(false)
+    expect(filter.test(url.replace('*', 'other'))).to.equal(false)
+    withFragment = Match.buildLanguageHeaderRule(1, 42, url + '#part', 'en-US')
+    expect(withFragment.condition.regexFilter).to.equal(
+      headerRule.condition.regexFilter)
+    expect(Match.buildLanguageHeaderRule(1, null, url, 'en-US')).to.equal(null)
 
-  it 'builds a global session header rule for manual proxy mode', ->
-    rule = Match.buildLanguageHeaderRule(1499999999, null, 'zh-CN')
-    expect(rule.condition.tabIds).to.equal(undefined)
-    expect(rule.condition.urlFilter).to.equal('|http')
-    expect(rule.action.requestHeaders[0].value).to.equal('zh-CN,zh;q=0.9')
+  describe 'session rules', ->
+    manager = rules = previousChrome = null
+
+    beforeEach ->
+      previousChrome = global.chrome
+      rules = {}
+      global.chrome =
+        scripting: {registerContentScripts: -> null}
+        webNavigation: {}
+        declarativeNetRequest:
+          getSessionRules: -> Promise.resolve(Object.values(rules))
+          updateSessionRules: ({removeRuleIds, addRules}) ->
+            delete rules[id] for id in removeRuleIds ? []
+            rules[headerRule.id] = headerRule for headerRule in addRules ? []
+            Promise.resolve()
+      manager = createManager(createOptions('auto'))
+
+    afterEach ->
+      clearTimeout(manager._refreshTimer)
+      global.chrome = previousChrome
+
+    it 'replaces same-language rules when navigating, and removes on direct', ->
+      manager.prepareNavigation(42, 'https://first.example/').then ->
+        [first] = Object.values(rules)
+        manager.prepareNavigation(42, 'https://second.example/').then ->
+          [second] = Object.values(rules)
+          expect(second.id).to.equal(first.id)
+          expect(second.condition.regexFilter).not.to.equal(
+            first.condition.regexFilter)
+          manager.prepareNavigation(42, 'https://direct.example/')
+      .then -> expect(Object.keys(rules)).to.deep.equal([])
+
+    it 'removes old global and broad tab rules during restoration', ->
+      rules[1499999999] = {id: 1499999999}
+      rules[1500000000] = {
+        id: 1500000000
+        condition: {tabIds: [42], urlFilter: '|http'}
+      }
+      rules[100] = {id: 100}
+      manager._restoreHeaderRules().then ->
+        expect(Object.keys(rules)).to.deep.equal(['100'])
+
+    it 'clears rules on option changes and tab closure', ->
+      manager.prepareNavigation(42, 'https://default.example/').then ->
+        manager.prepareNavigation(43, 'https://default.example/')
+      .then -> manager.onTabRemoved(42)
+      .then ->
+        [remaining] = Object.values(rules)
+        expect(remaining.condition.tabIds).to.deep.equal([43])
+        manager.scheduleRefreshAll()
+        manager._headerRuleQueue
+      .then -> expect(Object.keys(rules)).to.deep.equal([])

@@ -212,13 +212,14 @@ describe 'proxy environment MAIN world shim', ->
     expect(world.dom.foreign.attributes).to.deep.equal({})
 
 describe 'proxy environment ISOLATED world bridge', ->
-  it 'sends the document URL and referrer and applies the reply', ->
+  it 'applies the reply and only accepts updates for the current URL', ->
     dom = createDocument()
     sent = null
     messageListener = null
+    reply = null
     context = vm.createContext(
       document: dom.document
-      location: {href: 'about:blank'}
+      location: {href: 'https://parent.example/proxy'}
       Event: class Event
         constructor: (@type) -> null
       chrome:
@@ -228,21 +229,23 @@ describe 'proxy environment ISOLATED world bridge', ->
             addListener: (listener) -> messageListener = listener
           sendMessage: (message, callback) ->
             sent = message
-            callback(result: {
-              enabled: true
-              timezone: 'Etc/GMT'
-              language: 'en-US'
-            })
+            reply = callback
     )
     vm.runInContext(isolatedSource, context, filename: 'isolated.js')
-    expect(sent.args[0].url).to.equal('about:blank')
-    expect(sent.args[0].referrer).to.equal('https://parent.example/frame')
+    expect(sent.method).to.equal('getProxyEnvironment')
+    reply(result: {enabled: true})
     expect(dom.getPort().getAttribute('data-enabled')).to.equal('true')
 
-    messageListener(method: 'proxyEnvironment.update', state: {
-      enabled: false
-      timezone: 'Asia/Tokyo'
-      language: 'ja-JP'
+    context.location.href = 'https://parent.example/direct#anchor'
+    messageListener({
+      method: 'proxyEnvironment.update'
+      url: 'https://parent.example/direct'
+      state: {enabled: false, timezone: 'Asia/Tokyo', language: 'ja-JP'}
+    })
+    messageListener({
+      method: 'proxyEnvironment.update'
+      url: 'https://parent.example/proxy'
+      state: {enabled: true}
     })
     expect(dom.getPort().getAttribute('data-enabled')).to.equal('false')
     expect(dom.getPort().getAttribute('data-timezone')).to.equal('Asia/Tokyo')

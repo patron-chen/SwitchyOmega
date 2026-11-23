@@ -444,15 +444,22 @@ zeroBackground = (zeroStorage, opts) ->
     return if not force and
       zeroStorage['omega.local.refreshOnProfileChange'] == 'false'
     chrome.tabs.query {active: true, lastFocusedWindow: true}, (tabs) ->
-      url = tabs[0].pendingUrl or tabs[0].url
+      tab = tabs[0]
+      return unless tab
+      url = tab.pendingUrl or tab.url
       return if not url
       return if url.substr(0, 6) == 'chrome'
       return if url.substr(0, 6) == 'about:'
       return if url.substr(0, 4) == 'moz-'
-      if tabs[0].pendingUrl
-        chrome.tabs.update(tabs[0].id, {url: url})
+      reload = ->
+        if tab.pendingUrl
+          chrome.tabs.update(tab.id, {url: url})
+        else
+          chrome.tabs.reload(tab.id, {bypassCache: true})
+      if proxyEnvironment?.supported()
+        proxyEnvironment.prepareNavigation(tab.id, url).then(reload)
       else
-        chrome.tabs.reload(tabs[0].id, {bypassCache: true})
+        reload()
 
 
   resetAllOptions = ->
@@ -467,8 +474,7 @@ zeroBackground = (zeroStorage, opts) ->
     return unless request and request.method
 
     if request.method == 'getProxyEnvironment'
-      details = request.args?[0] ? {}
-      proxyEnvironment.getForSender(sender, details).then (result) ->
+      proxyEnvironment.getForSender(sender).then (result) ->
         respond(result: result)
       .catch (error) ->
         Log.error(request.method + ' ==>', error)

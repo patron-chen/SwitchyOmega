@@ -1,36 +1,61 @@
-hasExplicitRuleMatch = (results) ->
-  for result in results ? []
-    if result and not Array.isArray(result) and result.profileName?
-      return true
-  false
+parseHttpUrl = (url) ->
+  return null unless typeof url == 'string'
+  try
+    parsed = new URL(url)
+    return null unless parsed.protocol in ['http:', 'https:']
+    parsed.username = ''
+    parsed.password = ''
+    parsed.hash = ''
+    parsed
+  catch _
+    null
 
-isProxyProfile = (profile) ->
-  return false unless profile?.profileType
-  profile.profileType not in ['DirectProfile', 'SystemProfile']
+requestForUrl = (url, conditions) ->
+  # Chromium exposes only the origin to PAC for HTTPS requests.
+  pacUrl = if url.protocol == 'https:' then url.origin + '/' else url.href
+  conditions.requestFromUrl(pacUrl)
 
-isManualProxyProfile = (profile) ->
-  profile?.profileType in [
-    'FixedProfile'
-    'PacProfile'
-    'AutoDetectProfile'
-  ]
+isImplicitBypass = (url) ->
+  host = url.hostname.replace(/\.$/, '')
+  return true if /(^|\.)localhost$/.test(host)
+  if host == 'loopback' and globalThis.navigator?.platform == 'Win32'
+    return true
+  if host[0] == '['
+    return true if host in ['[::]', '[::1]', '[::ffff:0:0]']
+    return /^\[(?:fe[89ab][a-f0-9]:|::ffff:(?:7f[a-f0-9]{2}|a9fe):)/.test(host)
+  host == '0.0.0.0' or /^(127(\.\d+){3}|169\.254(\.\d+){2})$/.test(host)
 
-isResolvedMatch = (match) ->
-  profile = match?.profile
-  results = match?.results
-  return false unless profile?.name? and results?
-  return true unless results.length
+bypassesFixedProxy = (profile, url, request, conditions, implicit) ->
+  # Native fixed-server bypass rules use the effective port.
+  port = url.port or (if url.protocol == 'https:' then '443' else '80')
+  bypassRequest = Object.assign({}, request,
+    url: "#{url.protocol}//#{url.hostname}:#{port}#{url.pathname}")
+  for condition in (profile.bypassList ? []) by -1
+    pattern = condition.pattern?.trim().toLowerCase()
+    if pattern == '<-loopback>'
+      return false if implicit
+      continue
+    if condition.conditionType == 'BypassCondition' and
+        pattern? and pattern != condition.pattern
+      condition = {conditionType: 'BypassCondition', pattern: pattern}
+    return true if conditions.match(condition, bypassRequest)
+  implicit
 
-  result = results[results.length - 1]
-  if Array.isArray(result) and result[1] == null
-    return '+' + profile.name == result[0]
-  if result?.profileName?
-    return profile.name == result.profileName
-  true
-
-shouldEnableForMatch = (match, activeProfile) ->
-  return false unless isResolvedMatch(match) and isProxyProfile(match?.profile)
-  hasExplicitRuleMatch(match?.results) or isManualProxyProfile(activeProfile)
+shouldEnableForMatch = (match, url, request, conditions) ->
+  return false unless match?.profile?.profileType == 'FixedProfile'
+  results = match.results
+  result = results?[results.length - 1]
+  return false unless Array.isArray(result) and
+    /^(PROXY|HTTPS|SOCKS|SOCKS5) /.test(result[0])
+  proxy = result[2]
+  return false unless typeof proxy?.host == 'string' and proxy.host.trim()
+  nativeFixed = results.length == 1
+  if proxy.port? or not nativeFixed
+    port = Number(proxy.port)
+    return false unless Number.isInteger(port) and 0 < port <= 65535
+  implicit = isImplicitBypass(url)
+  return not implicit unless nativeFixed
+  not bypassesFixedProxy(match.profile, url, request, conditions, implicit)
 
 languageHeaderValue = (language) ->
   return '' unless typeof language == 'string' and language.length
@@ -38,9 +63,10 @@ languageHeaderValue = (language) ->
   return language if base.toLowerCase() == language.toLowerCase()
   language + ',' + base + ';q=0.9'
 
-buildLanguageHeaderRule = (id, tabId, language) ->
-  condition = {urlFilter: '|http'}
-  condition.tabIds = [tabId] if tabId?
+buildLanguageHeaderRule = (id, tabId, url, language) ->
+  url = parseHttpUrl(url)
+  return null unless url and Number.isInteger(tabId) and tabId >= 0
+  escapedUrl = url.href.replace(/[.*+?^$(){}|[\]\\]/g, '\\$&')
   {
     id: id
     priority: 1
@@ -51,14 +77,16 @@ buildLanguageHeaderRule = (id, tabId, language) ->
         operation: 'set'
         value: languageHeaderValue(language)
       }]
-    condition: condition
+    condition:
+      tabIds: [tabId]
+      resourceTypes: ['main_frame']
+      regexFilter: '^' + escapedUrl + '$'
+      isUrlFilterCaseSensitive: true
   }
 
 module.exports = {
-  hasExplicitRuleMatch
-  isProxyProfile
-  isManualProxyProfile
-  isResolvedMatch
+  parseHttpUrl
+  requestForUrl
   shouldEnableForMatch
   languageHeaderValue
   buildLanguageHeaderRule

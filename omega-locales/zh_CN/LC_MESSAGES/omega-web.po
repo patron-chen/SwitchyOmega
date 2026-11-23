@@ -357,10 +357,10 @@ msgid "options_group_proxyEnvironment"
 msgstr "代理环境伪装"
 
 msgid "options_proxyEnvironmentEnabled"
-msgstr "在手动代理模式下，或页面显式匹配到代理情景模式时，伪装时区和语言。"
+msgstr "页面网址最终匹配到固定代理服务器时，伪装时区和语言。"
 
 msgid "options_proxyEnvironmentHelp"
-msgstr "伪装生效时，Chromium 也会同步当前标签页网络请求的 Accept-Language；默认规则、Direct 和 System 页面保持浏览器原生环境。"
+msgstr "Chromium 也会同步命中网址的主页面请求头 Accept-Language。直连、绕过和无法确认代理路由的页面使用浏览器原生时区和语言。"
 
 msgid "options_proxyEnvironmentTimezone"
 msgstr "IANA 时区"
