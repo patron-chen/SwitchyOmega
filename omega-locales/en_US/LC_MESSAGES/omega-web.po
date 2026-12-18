@@ -394,7 +394,7 @@ msgid "options_proxyEnvironmentEnabled"
 msgstr "Spoof the time zone and language when a page URL resolves to a fixed proxy server."
 
 msgid "options_proxyEnvironmentHelp"
-msgstr "Chromium also aligns Accept-Language for the matching main page request. Direct, bypassed, and unconfirmed routes use the browser's native time zone and language."
+msgstr "Chromium sets Accept-Language for the matching main page and same-origin fetch and XHR calls that share its proxy route. Early requests may use the default header. Direct, bypassed, and unconfirmed routes use the browser's native time zone and language."
 
 msgid "options_proxyEnvironmentTimezone"
 msgstr "IANA time zone"

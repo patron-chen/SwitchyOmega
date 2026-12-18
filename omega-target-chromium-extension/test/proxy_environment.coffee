@@ -231,6 +231,70 @@ describe 'proxy environment request header', ->
       clearTimeout(manager._refreshTimer)
       global.chrome = previousChrome
 
+    apiFilter = ->
+      xhr = Object.values(rules).find (entry) ->
+        entry.condition.resourceTypes.join() == 'xmlhttprequest'
+      new RegExp(xhr.condition.regexFilter)
+
+    it 'aligns same-origin fetch and XHR before responding to the page', ->
+      sender = {tab: {id: 42}, frameId: 0, url: 'https://check.example/'}
+      manager.getForSender(sender).then (state) ->
+        expect(state.language).to.equal('ja-JP')
+        expect(Object.keys(rules)).to.have.length(2)
+        for entry in Object.values(rules)
+          expect(entry.condition.tabIds).to.deep.equal([42])
+          expect(entry.action.requestHeaders[0].value).to.equal(
+            'ja-JP,ja;q=0.9')
+        filter = apiFilter()
+        expect(filter.test('https://check.example/api/ip?x=1')).to.equal(true)
+        for url in [
+          'http://check.example/api/ip'
+          'https://check.example:8443/api/ip'
+          'https://check.example.net/api/ip'
+          'https://other.check.example/api/ip'
+          'https://direct.example/api/ip'
+        ]
+          expect(filter.test(url), url).to.equal(false)
+
+    it 'shares HTTP origins for fixed and host-based routes', ->
+      Promise.each ['fixed', 'auto'], (name) ->
+        manager = createManager(createOptions(name))
+        manager.prepareNavigation(42, 'http://nested.example:8000/a').then ->
+          filter = apiFilter()
+          expect(filter.test('http://nested.example:8000/api')).to.equal(true)
+          expect(filter.test('http://nested.example/api')).to.equal(false)
+
+    it 'keeps HTTP path matches exact, including earlier direct rules', ->
+      manager = createManager(createOptions('paths'))
+      url = 'http://paths.example/Proxy?x=1'
+      manager.prepareNavigation(42, url).then ->
+        expect(apiFilter().test(url)).to.equal(true)
+        expect(apiFilter().test('http://paths.example/api')).to.equal(false)
+        options = createOptions('auto')
+        options.currentProfile().rules.unshift(
+          rule('http://*/api/*', 'direct', 'UrlWildcardCondition'))
+        manager = createManager(options)
+        manager.prepareNavigation(42, 'http://other.example/')
+      .then ->
+        expect(apiFilter().test('http://other.example/api/ip')).to.equal(false)
+        manager.prepareNavigation(42, 'https://other.example/')
+      .then ->
+        expect(apiFilter().test('https://other.example/api/ip')).to.equal(true)
+
+    it 'restores both rules and keeps iframe state independent', ->
+      manager.prepareNavigation(42, 'https://first.example/').then ->
+        manager = createManager(createOptions('auto'))
+        manager._restoreHeaderRules()
+      .then ->
+        manager.getForSender({
+          tab: {id: 42}, frameId: 1, url: 'https://other.example/'
+        })
+      .then ->
+        expect(apiFilter().test('https://first.example/api/ip')).to.equal(true)
+        expect(apiFilter().test('https://other.example/api/ip')).to.equal(false)
+        manager.onTabRemoved(42)
+      .then -> expect(Object.keys(rules)).to.deep.equal([])
+
     it 'replaces same-language rules when navigating, and removes on direct', ->
       manager.prepareNavigation(42, 'https://first.example/').then ->
         [first] = Object.values(rules)
@@ -257,8 +321,9 @@ describe 'proxy environment request header', ->
         manager.prepareNavigation(43, 'https://default.example/')
       .then -> manager.onTabRemoved(42)
       .then ->
-        [remaining] = Object.values(rules)
-        expect(remaining.condition.tabIds).to.deep.equal([43])
+        expect(Object.keys(rules)).to.have.length(2)
+        for remaining in Object.values(rules)
+          expect(remaining.condition.tabIds).to.deep.equal([43])
         manager.scheduleRefreshAll()
         manager._headerRuleQueue
       .then -> expect(Object.keys(rules)).to.deep.equal([])

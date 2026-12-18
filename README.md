@@ -31,10 +31,13 @@ proxy server through a rule, a manually selected profile, or a default profile.
 Direct and bypassed URLs, System, and routes that depend on a custom PAC script
 or WPAD use the browser's native time zone and language.
 
-Chromium aligns the network `Accept-Language` header for the matching main
-document URL in its tab. Iframe requests and other resources use the browser's
-default header. A request sent before the rule is installed also uses the
-default header. This feature requires Chrome 119 or later.
+Chromium sets `Accept-Language` for the matching main document URL in its tab
+and for same-origin fetch and XMLHttpRequest calls that share its proxy route.
+HTTPS routes use the origin. For HTTP routes that can vary by path or query,
+only API requests to the exact document URL use the preset. Cross-origin calls,
+iframe navigations, and other resources keep the browser's default header.
+Requests sent before the rules are installed, including the first navigation,
+may also use the default header. This feature requires Chrome 119 or later.
 The shims remain installed in passthrough mode on non-matching pages, so deep
 anti-tampering checks can still detect wrapped constructors. Chrome also does
 not guarantee that navigation events run before the page's first synchronous

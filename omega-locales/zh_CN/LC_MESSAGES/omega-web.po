@@ -360,7 +360,7 @@ msgid "options_proxyEnvironmentEnabled"
 msgstr "页面网址最终匹配到固定代理服务器时，伪装时区和语言。"
 
 msgid "options_proxyEnvironmentHelp"
-msgstr "Chromium 也会同步命中网址的主页面请求头 Accept-Language。直连、绕过和无法确认代理路由的页面使用浏览器原生时区和语言。"
+msgstr "Chromium 会为命中的主页面和能确认走相同代理的同源 fetch、XHR 请求设置 Accept-Language。规则生效前发出的请求可能使用默认请求头。直连、绕过和无法确认代理路由的页面使用浏览器原生时区和语言。"
 
 msgid "options_proxyEnvironmentTimezone"
 msgstr "IANA 时区"

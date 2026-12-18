@@ -1,3 +1,9 @@
+originConditions = [
+  'HostWildcardCondition', 'HostRegexCondition', 'GeositeCondition'
+  'IpCondition', 'HostLevelsCondition', 'BypassCondition'
+  'TrueCondition', 'FalseCondition'
+]
+
 parseHttpUrl = (url) ->
   return null unless typeof url == 'string'
   try
@@ -57,16 +63,42 @@ shouldEnableForMatch = (match, url, request, conditions) ->
   return not implicit unless nativeFixed
   not bypassesFixedProxy(match.profile, url, request, conditions, implicit)
 
+# HTTPS PAC inputs have no path. For HTTP, an earlier URL rule can send an
+# API call direct even when the page matched a host rule or the default.
+canShareOrigin = (url, match, options, profiles) ->
+  return true if url.protocol == 'https:'
+  profile = if options._tempProfileActive
+    options._tempProfile
+  else
+    options.currentProfile()
+  for result in match.results
+    return false unless profile?
+    if profile.profileType == 'FixedProfile'
+      return (profile.bypassList ? []).every (condition) ->
+        condition.conditionType == 'BypassCondition'
+    return false unless profiles.isInclusive(profile)
+    for rule in profiles.analyze(profile).analyzed
+      return false unless rule.condition.conditionType in originConditions
+      break if rule == result
+    profile = if Array.isArray(result)
+      profiles.byKey(result[0], options.getAll())
+    else
+      options.profile(result.profileName)
+  false
+
 languageHeaderValue = (language) ->
   return '' unless typeof language == 'string' and language.length
   base = language.split('-')[0]
   return language if base.toLowerCase() == language.toLowerCase()
   language + ',' + base + ';q=0.9'
 
-buildLanguageHeaderRule = (id, tabId, url, language) ->
+buildLanguageHeaderRule = (id, tabId, url, language,
+    type = 'main_frame', shareOrigin = false) ->
   url = parseHttpUrl(url)
   return null unless url and Number.isInteger(tabId) and tabId >= 0
-  escapedUrl = url.href.replace(/[.*+?^$(){}|[\]\\]/g, '\\$&')
+  originOnly = type == 'xmlhttprequest' and shareOrigin
+  target = if originOnly then url.origin + '/' else url.href
+  escapedUrl = target.replace(/[.*+?^$(){}|[\]\\]/g, '\\$&')
   {
     id: id
     priority: 1
@@ -79,8 +111,8 @@ buildLanguageHeaderRule = (id, tabId, url, language) ->
       }]
     condition:
       tabIds: [tabId]
-      resourceTypes: ['main_frame']
-      regexFilter: '^' + escapedUrl + '$'
+      resourceTypes: [type]
+      regexFilter: '^' + escapedUrl + (if originOnly then '' else '$')
       isUrlFilterCaseSensitive: true
   }
 
@@ -88,6 +120,7 @@ module.exports = {
   parseHttpUrl
   requestForUrl
   shouldEnableForMatch
+  canShareOrigin
   languageHeaderValue
   buildLanguageHeaderRule
 }

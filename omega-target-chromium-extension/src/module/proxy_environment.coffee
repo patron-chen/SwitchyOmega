@@ -91,7 +91,7 @@ class ProxyEnvironmentManager
       ]
 
   getForSender: (sender) ->
-    @resolve(sender?.url)
+    @_frameState(sender?.tab?.id, sender?.frameId, sender?.url)
 
   resolve: (url) ->
     @options.ready.then =>
@@ -110,6 +110,8 @@ class ProxyEnvironmentManager
           match, parsedUrl, request, OmegaPac.Conditions)
         {
           enabled: enabled
+          shareOrigin: enabled and Match.canShareOrigin(
+            parsedUrl, match, @options, OmegaPac.Profiles)
           timezone: config.timezone
           language: config.language
           profileName: match?.profile?.name ? ''
@@ -156,12 +158,15 @@ class ProxyEnvironmentManager
     clearTimeout(@_refreshTimer) if @_refreshTimer?
     @_refreshTimer = setTimeout((=> @refreshAll()), 50)
 
+  _frameState: (tabId, frameId, url) ->
+    state = @resolve(url)
+    return state unless frameId == 0 and tabId?
+    # Install both rules before reporting the language to the main document.
+    @_queueHeaderRule(tabId, url, state).then(-> state)
+
   _updateFrame: (details) ->
     revision = @_settingsRevision
-    getState = @resolve(details.url)
-    if details.frameId == 0
-      @_queueHeaderRule(details.tabId, details.url, getState)
-    getState.then (state) =>
+    @_frameState(details.tabId, details.frameId, details.url).then (state) =>
       return unless details.documentId? and revision == @_settingsRevision
       chrome.tabs.sendMessage details.tabId, {
         method: 'proxyEnvironment.update'
@@ -178,7 +183,8 @@ class ProxyEnvironmentManager
         condition = rule.condition
         if rule.id != LEGACY_GLOBAL_HEADER_RULE_ID and
             condition?.tabIds?.length == 1 and condition.regexFilter? and
-            condition.resourceTypes?.join() == 'main_frame' and
+            condition.resourceTypes?.join() in
+              ['main_frame', 'xmlhttprequest'] and
             rule.action?.requestHeaders?[0]?.value?
           @_rememberHeaderRule(rule)
         else
@@ -214,7 +220,7 @@ class ProxyEnvironmentManager
     )
 
   _clearHeaderRules: ->
-    removeRuleIds = (rule.id for own tabId, rule of @_headerRulesByTab)
+    removeRuleIds = Object.keys(@_headerRuleIds).map(Number)
     return true unless removeRuleIds.length
     Promise.resolve(chrome.declarativeNetRequest.updateSessionRules({
       removeRuleIds: removeRuleIds
@@ -224,52 +230,56 @@ class ProxyEnvironmentManager
       true
 
   _updateHeaderRule: (tabId, url, state) ->
-    current = @_headerRulesByTab[tabId]
-    rule = null
+    current = @_headerRulesByTab[tabId] ? {}
+    removeRuleIds = (rule.id for own type, rule of current)
+    addRules = []
     if state?.enabled
-      id = current?.id ? @_allocateHeaderRuleId()
-      unless id?
-        throw new Error('No proxy environment header rule IDs available')
-      rule = Match.buildLanguageHeaderRule(id, tabId, url, state.language)
-    return true unless current? or rule?
-    if current? and rule? and current.filter == rule.condition.regexFilter and
-        current.value == rule.action.requestHeaders[0].value
-      return true
+      for type in ['main_frame', 'xmlhttprequest']
+        id = current[type]?.id ? @_allocateHeaderRuleId(addRules[0]?.id)
+        unless id?
+          throw new Error('No proxy environment header rule IDs available')
+        rule = Match.buildLanguageHeaderRule(id, tabId, url, state.language,
+          type, state.shareOrigin)
+        addRules.push(rule) if rule?
+    if removeRuleIds.length == addRules.length and addRules.every (rule) ->
+      previous = current[rule.condition.resourceTypes[0]]
+      previous?.filter == rule.condition.regexFilter and
+        previous.value == rule.action.requestHeaders[0].value
+    then return true
 
-    removeRuleIds = if current? then [current.id] else []
-    addRules = if rule? then [rule] else []
+    # The document and its API requests must switch languages together.
     api = chrome.declarativeNetRequest
     forgetCurrent = =>
-      return unless current?
-      delete @_headerRuleIds[current.id]
+      delete @_headerRuleIds[id] for id in removeRuleIds
       delete @_headerRulesByTab[tabId]
     Promise.resolve(api.updateSessionRules({removeRuleIds, addRules})).then =>
       forgetCurrent()
-      @_rememberHeaderRule(rule) if rule?
+      @_rememberHeaderRule(rule) for rule in addRules
       true
     .catch (error) ->
-      # A rejected replacement leaves the old rule installed.
-      throw error unless current? and rule?
+      # A rejected replacement leaves the old rules installed.
+      throw error unless removeRuleIds.length and addRules.length
       Promise.resolve(api.updateSessionRules({removeRuleIds})).then ->
         forgetCurrent()
         throw error
 
   _rememberHeaderRule: (rule) ->
     @_headerRuleIds[rule.id] = true
-    @_headerRulesByTab[rule.condition.tabIds[0]] = {
+    tabRules = @_headerRulesByTab[rule.condition.tabIds[0]] ?= {}
+    tabRules[rule.condition.resourceTypes[0]] = {
       id: rule.id
       filter: rule.condition.regexFilter
       value: rule.action.requestHeaders[0].value
     }
 
-  _allocateHeaderRuleId: ->
+  _allocateHeaderRuleId: (reserved) ->
     attempts = HEADER_RULE_ID_MAX - HEADER_RULE_ID_MIN + 1
     while attempts-- > 0
       id = @_nextHeaderRuleId
       @_nextHeaderRuleId++
       if @_nextHeaderRuleId > HEADER_RULE_ID_MAX
         @_nextHeaderRuleId = HEADER_RULE_ID_MIN
-      return id unless @_headerRuleIds[id]
+      return id unless id == reserved or @_headerRuleIds[id]
     null
 
   _isHeaderRuleId: (id) ->
